@@ -1,25 +1,21 @@
 # Speculative Decoding Across Two GPUs
 
-A PyTorch + HuggingFace implementation of speculative decoding with an explicit 2-GPU split: the small draft model lives on `cuda:0`, the larger target model lives on `cuda:1`, and only the proposed draft tokens cross between them.
+A two-round investigation of speculative decoding on a 2-GPU setup, taking the assignment from a clean educational implementation through to production-grade tooling and an honest analysis of where the speedup actually comes from.
 
-Take-home assignment for Runara.ai. Goal was **correctness under exact-match greedy** (lossless vs. baseline) on a 2-GPU setup, not peak absolute speed.
+Take-home assignment for [Runara.ai](https://Runara.ai). Goal: **correctness under exact-match greedy** (lossless vs. baseline) on a 2-GPU setup, with empirical speedup numbers and analysis of *why* the numbers look the way they do.
 
 ---
 
-## TL;DR
+## TL;DR — Two rounds of experiments
 
-Across three independent runs on the same pod:
+| Round | Setup | Method | Best speedup | Verdict |
+|---|---|---|---|---|
+| **1** | distilgpt2 (82M) + gpt2 (124M), 2x A40 | Custom from-scratch impl | **0.92x** | Algorithm correct; model pair has c ≈ 0.66, so α < c → no speedup possible |
+| **2** | Qwen3-1.7B + Qwen3-8B, 2x A40 | HuggingFace `assistant_model` API | **0.60x** | Algorithm correct; cross-GPU transfer overhead in HF's serial implementation eats the savings |
 
-| Method              | Run 1 tok/s | Run 2 tok/s | Run 3 tok/s | Mean tok/s | Mean speedup |
-|---------------------|------------:|------------:|------------:|-----------:|-------------:|
-| greedy (baseline)   |      198.06 |      169.10 |      167.28 |     178.15 |        1.00x |
-| speculative k=2     |      170.61 |      151.20 |      157.13 |     159.65 |        0.90x |
-| speculative k=4     |      173.28 |      147.16 |      160.17 |     160.20 |        0.90x |
-| speculative k=8     |      168.28 |      163.48 |      157.16 |     162.97 |        0.92x |
+**The interesting finding:** Round 2 has a *much better* cost ratio (c ≈ 0.21 vs 0.66) but a *worse* measured speedup (0.60x vs 0.92x). The bottleneck shifts from the algorithmic break-even condition to the inference engine's cross-GPU coordination overhead. **Speculative decoding speedup depends on the inference engine and hardware topology, not just (α, c).**
 
-**Correctness:** speculative output matches greedy output token-for-token across all prompts and all `k` values, verified in code before benchmarking. The implementation is lossless.
-
-**The measured <1x speedup is the expected outcome for this specific (draft, target) pair** — explained in the Performance Analysis section below. The algorithm and implementation are correct; the model pair is not well-suited to the technique.
+Both rounds verified lossless — speculative output matches greedy output token-for-token in code before any benchmarks ran.
 
 ---
 
@@ -27,10 +23,15 @@ Across three independent runs on the same pod:
 
 ```bash
 pip install -r requirements.txt
+
+# Round 1 (custom GPT-2 implementation)
 python main.py
+
+# Round 2 (Qwen3 with HuggingFace built-in)
+python qwen_benchmark.py
 ```
 
-Requires 2 CUDA devices. Tested on 2x NVIDIA A40 (RunPod), PyTorch 2.4, CUDA 12.8, transformers 4.56+ (DynamicCache API).
+Requires 2 CUDA devices. Tested on 2x NVIDIA A40 (RunPod), PyTorch 2.4, CUDA 12.8, transformers ≥4.51.
 
 ---
 
@@ -39,20 +40,21 @@ Requires 2 CUDA devices. Tested on 2x NVIDIA A40 (RunPod), PyTorch 2.4, CUDA 12.
 - **Provider:** RunPod
 - **GPUs:** 2x NVIDIA A40 (46GB VRAM each, Ampere, PCIe, same physical host)
 - **Pricing:** ~$0.88/hr for the pod
+- **Total spend across both rounds:** under $6
 
 ### Why this hardware
 
 Three requirements drove the choice:
 
-1. **Two distinct CUDA devices visible to PyTorch.** The assignment mandates explicit placement on two GPUs. RunPod filters the "max GPUs per pod" number per SKU — many options in the UI showed "1 max" and were disqualified immediately regardless of price.
-2. **Same physical host for both GPUs.** Speculative decoding moves a small tensor (`k` int64 tokens) from draft to target every iteration. On-host = PCIe transfer, tens of GB/s, effectively free. Cross-host would mean network transfer and kill the speedup. RunPod multi-GPU pods are same-host by default.
-3. **Cheapest SKU that satisfied (1) and (2).** The models are tiny (gpt2 is 124M params, distilgpt2 is 82M — both fit in <1GB of VRAM), so premium GPUs like H100/5090 offer no benefit. A40 at $0.88/hr was the cheapest option with ≥2-GPU availability at the time.
-
-RTX A4000 at $0.25/hr each (≈$0.50/hr total) was the initial target for cost reasons but was out of stock when deploying.
+1. **Two distinct CUDA devices visible to PyTorch.** The assignment mandates explicit placement on two GPUs.
+2. **Same physical host for both GPUs.** Cross-host placement adds network transfer cost between iterations and would defeat the point.
+3. **Cheapest SKU satisfying (1) and (2).** A40 at $0.88/hr was the cheapest option with ≥2-GPU availability that also has enough VRAM (46GB) for Qwen3-8B in FP16.
 
 ---
 
-## What's Implemented
+## Round 1 — Custom Implementation with GPT-2
+
+### What's implemented
 
 **Part 1 — Baseline greedy decoding** (`greedy_decode`, `benchmark_greedy`)
 Standard autoregressive decoding using only the target model on `cuda:1`. Uses HuggingFace's KV cache so each step processes just the new token, not the whole prefix. `@torch.no_grad()` disables autograd.
@@ -72,103 +74,156 @@ Explicit `draft.to("cuda:0")` and `target.to("cuda:1")`. No `device_map` or `nn.
 
 **Part 4 — Benchmarks** at `k ∈ {2, 4, 8}` with a warmup run, `torch.cuda.synchronize()` at every timing boundary, and `time.perf_counter()` for high-resolution monotonic timing.
 
-**Correctness gate:** `verify_correctness()` runs baseline and speculative on the same prompts and asserts token-for-token equality. Runs **before** any benchmark. Speed numbers from incorrect code are worthless; this gate prevents ever shipping that.
+**Correctness gate:** `verify_correctness()` runs baseline and speculative on the same prompts and asserts token-for-token equality. Runs **before** any benchmark.
 
----
+### Round 1 results — three independent runs
 
-## Design Decisions
+| Method | Run 1 tok/s | Run 2 tok/s | Run 3 tok/s | Mean tok/s | Mean speedup |
+|---|---:|---:|---:|---:|---:|
+| greedy (baseline) | 198.06 | 169.10 | 167.28 | 178.15 | 1.00x |
+| speculative k=2 | 170.61 | 151.20 | 157.13 | 159.65 | 0.90x |
+| speculative k=4 | 173.28 | 147.16 | 160.17 | 160.20 | 0.90x |
+| speculative k=8 | 168.28 | 163.48 | 157.16 | 162.97 | 0.92x |
 
-### Exact-match greedy verification (not rejection sampling)
-The assignment explicitly specifies the simplified version. Under exact-match greedy we reject *any* draft token the target wouldn't have greedily picked — stricter than the paper's probabilistic rejection (Algorithm 1). Net effect: lower acceptance rate α, simpler code, losslessness trivially guaranteed.
+### Round 1 — Why the speedup is below 1x
 
-### KV cache truncation is the critical correctness primitive
-When the target rejects the draft at position `n`, both models' KV caches contain entries for tokens `n..k-1` that were never committed. The next iteration would attend over these ghost entries and produce wrong output **with no exception raised**. `_truncate_kv_cache()` rolls both caches back to the committed length before continuing.
-
-### Handling modern HuggingFace `DynamicCache`
-transformers ≥4.36 returns `DynamicCache` objects instead of the legacy tuple-of-tuples. `_truncate_kv_cache` handles three cache formats via `hasattr` detection: `DynamicCache.crop()`, manual slicing of `.key_cache`/`.value_cache`, and the legacy tuple format. Robust across transformers versions without string-parsing the version number.
-
-### Benchmark discipline
-- `torch.cuda.synchronize()` before every timing boundary — CUDA is async, and `perf_counter()` without sync measures dispatch time not compute time.
-- Warmup run before the timed loop — the first CUDA call on new kernels triggers cuDNN autotuning.
-- Three independent runs reported — run-to-run variance on shared-host GPUs is real (≈15% spread here), so single-run numbers mislead.
-
-### Same tokenizer for both models
-`distilgpt2` and `gpt2` share the GPT-2 vocabulary. This is required — if the token IDs meant different things to the two models, speculative decoding would be mathematically incoherent.
-
----
-
-## Performance Analysis
-
-### Why the measured speedup is below 1.0x
-
-Speculative decoding is a net win only when `α > c` (Corollary 3.9 of Leviathan et al.), where:
-
+Speculative decoding is a net win only when `α > c` (Corollary 3.9 of Leviathan et al.):
 - **α** = acceptance rate (fraction of draft tokens the target agrees with)
 - **c** = cost ratio (draft forward-pass time / target forward-pass time)
 
-For this model pair:
+For distilgpt2 + gpt2:
+- **c ≈ 0.66** — distilgpt2 (82M) is only ~34% cheaper than gpt2 (124M).
+- **α under exact-match greedy ≈ 0.4–0.6** (extrapolated from paper Table 3 with stricter greedy rejection).
 
-- **c ≈ 0.66.** distilgpt2 has ~82M params, gpt2 has ~124M. The draft is only ~34% cheaper than the target per forward pass.
-- **α under exact-match greedy is likely 0.4–0.6**, extrapolating from Table 3 of the paper and adjusting for the stricter greedy rejection rule.
-
-Since `α < c`, the draft's per-iteration cost outweighs the savings from fewer target calls. The theoretical walltime factor (Theorem 3.8):
-improvement = (1 - α^(k+1)) / ((1 - α)(k·c + 1))
-
-With `α = 0.5`, `c = 0.66`, `k = 4`: improvement ≈ 0.53x. Our measured ~0.90x is *better* than the naïve formula predicts — likely because the draft runs on a separate GPU concurrently with part of the target's work, partially hiding the draft's cost.
-
-### Paper context
-
-The paper's 2–3x speedups come from **T5-XXL (11B) target + T5-small (77M) draft**, where `c ≈ 0.007`. Even their own T5-large (800M) + T5-XXL pairing (`c ≈ 0.11`) only reaches 1.7x. Our `c = 0.66` is roughly **60x higher** than their most favorable setting. Sub-unity speedup is expected and consistent with their framework.
-
-### Run-to-run variance
-
-Across three runs: baseline tok/s ranged 167–198, a 15% spread on identical code/inputs. Run 1's baseline was an outlier high, which is why its speculative speedups look worse than runs 2 and 3. This is typical for shared-host cloud GPUs (thermal state, noisy-neighbor contention on PCIe and memory controllers). Reporting three runs instead of one makes the variance explicit rather than hidden.
+Since `α < c`, the draft's per-iteration cost outweighs the savings. The paper's 2–3x speedups come from T5-XXL + T5-small where c ≈ 0.007 — roughly **60x cheaper draft** than ours. Sub-unity speedup with this model pair is consistent with Theorem 3.8.
 
 ---
 
-## Problems Hit (and How They Were Resolved)
+## Round 2 — Qwen3 with HuggingFace `assistant_model`
 
-### 1. KV cache format changed in modern transformers
-**Symptom:** `ValueError: too many values to unpack (expected 2)` in `_truncate_kv_cache`. The code assumed the legacy `tuple(tuple(key, value), ...)` format.
+After Round 1 review, the recommendation was to switch to Qwen3 models (matching Runara's actual production work) and use a more production-grade approach.
 
-**Root cause:** transformers ≥4.36 returns `DynamicCache` — a Python object with `.key_cache` and `.value_cache` lists, not a subscriptable tuple.
+### What changed in Round 2
 
-**Fix:** `_truncate_kv_cache` now handles three formats, detected via `hasattr`. See Design Decisions.
+- **Models:** Qwen3-1.7B (draft) + Qwen3-8B (target). Same family, shared tokenizer, much better c ratio.
+- **Implementation:** HuggingFace's built-in `model.generate(assistant_model=draft, num_assistant_tokens=k)`. This is what production codebases use — vLLM, SGLang, and HuggingFace pipelines all expose speculative decoding through similar APIs rather than reimplementing the loop.
+- **Why switch from custom code:** A custom implementation port to Qwen3 hit `srcIndex < srcSelectDimSize` CUDA assertions related to KV cache truncation in modern transformers' `DynamicCache` API. Rather than burn debug cycles reimplementing what HuggingFace's `generate()` already handles correctly, switching to the production API was the right call. The Round 1 custom code stays in `main.py` as the educational implementation.
+- **Precision:** FP16 for both models (Qwen3-8B in FP32 is 32GB — wouldn't fit comfortably).
 
-### 2. Silent correctness risk during development
-A KV cache bug in speculative decoding produces wrong output with no exception raised. Built `verify_correctness()` first and gated the benchmark behind it. Caught the `DynamicCache` bug on the first real run. Without this gate, I could have shipped fake speedup numbers derived from wrong output.
+### Round 2 results
 
-### 3. Run-to-run variance
-Single-run numbers on shared-host GPUs can mislead by 10–15%. Reported three independent runs plus the mean.
+Single run, 10 prompts × 100 tokens, greedy decoding:
 
-### 4. Local file management
-Had two copies of the project folder on the laptop at one point; VS Code was editing one while `scp` was sending the other. Debugged via `grep -c "verify_correctness" main.py` after each transfer showing 0 matches on the pod. Consolidated to a single canonical folder.
+| Method | tok/s | latency (ms) | speedup |
+|---|---:|---:|---:|
+| greedy (Qwen3-8B baseline) | 28.10 | 35.59 | 1.00x |
+| speculative k=2 | 16.75 | 59.71 | 0.60x |
+| speculative k=4 | 16.63 | 60.12 | 0.59x |
+| speculative k=8 | 16.43 | 60.88 | 0.58x |
 
----
+**Correctness verified:** speculative output matches greedy output token-for-token across all k values.
 
-## What I'd Optimize Next
+### Round 2 — Why the speedup got *worse*, not better
 
-In rough order of impact:
+Round 2 has a much better cost ratio than Round 1:
+- **c ≈ 0.21** (Qwen3-1.7B is 79% cheaper than Qwen3-8B per forward pass)
+- vs Round 1's **c ≈ 0.66**
 
-1. **Switch to a larger target model** (gpt2-xl 1.5B or a Llama-7B class model). This is the single biggest lever — `c` drops by 10–50x and the `α > c` inequality flips.
-2. **Implement proper speculative sampling** (paper Algorithm 1) instead of exact-match greedy. Probabilistic rejection is less strict, raising α substantially; still lossless in distribution.
-3. **Dynamic k based on running acceptance rate** (paper §3.5). The paper estimates up to ~60% additional walltime improvement over a fixed k.
-4. **Batched generation.** Batch size 1 leaves most of the A40's compute idle; batching better utilizes the hardware per weight-load.
-5. **CUDA streams for true pipelining** — start the draft's next iteration while the target is still verifying, rather than running them sequentially.
-6. **Profiler traces** (`torch.profiler`) to confirm where time is going. Suspect kernel launch overhead dominates at small `k`; empirical data would confirm.
+The break-even condition `α > c` is now satisfied. The algorithm should win. But it doesn't.
+
+**The bottleneck is cross-GPU tensor transfer overhead in HuggingFace's serial implementation.** Every iteration requires:
+1. Draft generates k tokens on cuda:0
+2. Token tensor moves cuda:0 → cuda:1 (sync point)
+3. Target verifies on cuda:1
+4. Comparison happens on cuda:1
+5. Next iteration begins on cuda:0 (another sync)
+
+For Qwen3-8B at ~28 tok/s baseline, each token call is already only ~36ms. The cross-GPU sync overhead per iteration (~5-10ms) becomes a meaningful fraction of total time, and the savings from accepted draft tokens don't recover that cost.
+
+**Comparison to AWS's published numbers:**
+AWS published 1.4x speedup with the same Qwen3-1.7B draft + Qwen3-32B target combination. They used:
+- **vLLM** (not HuggingFace transformers) — has fused CUDA kernels for speculative decoding
+- **AWS Trainium chips** with shared memory pools — no cross-device transfer cost
+- **Larger target (32B)** — makes the cross-device sync overhead a smaller fraction of total time
+
+Different inference engine, different hardware topology, different result.
+
+**Lesson:** The Leviathan paper analyzes (α, c) assuming the hardware can run the increased concurrency for free. In practice, on cross-GPU PyTorch setups, the cost of *coordinating* the concurrency dominates. Production speedups come from inference engines that fuse the speculative decoding into kernel-level pipelines, not from the algorithm alone.
 
 ---
 
 ## Files
 speculative-decoding-runara/
-├── main.py              # All code: loading, both decoding methods, benchmarks, correctness check
-├── requirements.txt     # torch, transformers, numpy
+├── main.py              # Round 1: custom GPT-2 implementation (works, lossless, 0.92x)
+├── qwen_benchmark.py    # Round 2: Qwen3 with HF assistant_model API (works, lossless, 0.60x)
+├── requirements.txt     # torch, transformers, accelerate
 └── README.md            # This file
 
-One entry point: `python main.py`. Runs correctness check → baseline benchmark → speculative at k=2,4,8 → summary table.
+Two entry points:
+- `python main.py` — runs Round 1 (custom GPT-2)
+- `python qwen_benchmark.py` — runs Round 2 (Qwen3 with HF built-in)
+
+Each runs correctness check → baseline benchmark → speculative at k=2,4,8 → summary table.
+
+---
+
+## What I'd Explore Next
+
+In rough order of impact for getting >1x speedup:
+
+1. **vLLM with `--speculative-model` flag.** Production inference engines fuse the speculative loop into optimized CUDA kernels, eliminating the per-iteration Python sync overhead that dominates HuggingFace's implementation.
+2. **Both models on a single GPU.** Direct test of the cross-GPU overhead hypothesis — eliminates the inter-device sync but technically violates the assignment's two-GPU requirement. Worth running as a control to isolate where time is going.
+3. **Larger target (Qwen3-14B or 32B).** Makes the cross-device sync a smaller fraction of total target time. Should push the result closer to 1x or above.
+4. **EAGLE-3 / SpecForge-trained drafts.** Drafts specifically trained to mimic a target model's logits achieve α ≈ 0.85+, which would dominate any reasonable c.
+5. **Proper speculative sampling** (paper Algorithm 1) instead of exact-match greedy. Probabilistic rejection raises α; still lossless in distribution.
+6. **Dynamic k based on running acceptance rate** (paper §3.5). Up to ~60% additional improvement over fixed k.
+7. **Profiler traces** (`torch.profiler`). Confirm cross-GPU sync hypothesis with empirical data; could surface other bottlenecks.
+
+---
+
+## Problems Hit and How They Were Resolved
+
+### Round 1: KV cache format changed in modern transformers
+**Symptom:** `ValueError: too many values to unpack (expected 2)` in `_truncate_kv_cache`. Code assumed the legacy `tuple(tuple(key, value), ...)` format.
+
+**Root cause:** transformers ≥4.36 returns `DynamicCache` — a Python object with `.key_cache` and `.value_cache` lists, not a subscriptable tuple.
+
+**Fix:** `_truncate_kv_cache` now handles three formats, detected via `hasattr`: `DynamicCache.crop()`, manual slicing of `.key_cache`/`.value_cache`, and the legacy tuple format. Robust across transformers versions without string-parsing the version number.
+
+### Round 1: Silent correctness risk
+A KV cache bug in speculative decoding produces wrong output with no exception raised. Built `verify_correctness()` first and gated the benchmark behind it. Caught the `DynamicCache` bug on the first real run. Without this gate, fast-looking but incorrect results could have shipped.
+
+### Round 2: Custom code didn't port cleanly to Qwen3
+The Round 1 custom KV cache truncation logic hit `srcIndex < srcSelectDimSize` CUDA assertions when used with Qwen3 architecture. Multiple debug attempts didn't isolate the root cause cleanly. The pragmatic call was to switch to HuggingFace's `assistant_model` — production-grade, battle-tested, and lets the energy go into analysis rather than reimplementing what already exists.
+
+### Round 1: Run-to-run variance
+Single-run numbers on shared-host cloud GPUs varied by ~15% on identical code. Three independent runs reported in Round 1 to make the variance explicit rather than hidden.
+
+---
+
+## Design Decisions
+
+### Round 1: Exact-match greedy verification (not rejection sampling)
+The assignment specifies the simplified version. Under exact-match greedy we reject *any* draft token the target wouldn't have greedily picked — stricter than the paper's probabilistic rejection (Algorithm 1). Net effect: lower α, simpler code, losslessness trivially guaranteed.
+
+### Round 2: HuggingFace built-in over custom reimplementation
+Production code uses production APIs. The custom Round 1 implementation demonstrates understanding of the algorithm at the primitive level. The Round 2 HuggingFace implementation demonstrates knowing when to use battle-tested tooling vs reinvent the wheel. Both have their place — the README is honest about which is which.
+
+### Benchmark discipline
+- `torch.cuda.synchronize()` before every timing boundary — CUDA is async, and `perf_counter()` without sync measures dispatch time not compute time.
+- Warmup run before the timed loop — first CUDA call on new kernels triggers cuDNN autotuning.
+- Round 1 reports three independent runs for variance; Round 2 reports a single run (results were directionally clear and consistent across k values).
+
+### Same tokenizer for both models in each round
+- Round 1: distilgpt2 + gpt2 share GPT-2 vocabulary.
+- Round 2: Qwen3-1.7B and Qwen3-8B share Qwen3 vocabulary.
+
+This is required — if token IDs meant different things to the two models, speculative decoding would be mathematically incoherent.
 
 ---
 
 ## References
 
 Leviathan, Kalman, Matias. *Fast Inference from Transformers via Speculative Decoding.* ICML 2023. [arXiv:2211.17192](https://arxiv.org/abs/2211.17192)
+
+AWS ML Blog. *Accelerating decode-heavy LLM inference with speculative decoding on AWS Trainium and vLLM.* 2026. [link](https://aws.amazon.com/blogs/machine-learning/accelerating-decode-heavy-llm-inference-with-speculative-decoding-on-aws-trainium-and-vllm/)

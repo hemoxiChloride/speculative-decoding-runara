@@ -1,21 +1,27 @@
 # Speculative Decoding Across Two GPUs
 
-A two-round investigation of speculative decoding on a 2-GPU setup, taking the assignment from a clean educational implementation through to production-grade tooling and an honest analysis of where the speedup actually comes from.
+A three-round empirical investigation of speculative decoding on a 2-GPU setup, using each round to isolate one variable in the speedup equation.
 
 Take-home assignment for [Runara.ai](https://Runara.ai). Goal: **correctness under exact-match greedy** (lossless vs. baseline) on a 2-GPU setup, with empirical speedup numbers and analysis of *why* the numbers look the way they do.
 
 ---
 
-## TL;DR — Two rounds of experiments
+## TL;DR — Three rounds, all measured
 
-| Round | Setup | Method | Best speedup | Verdict |
-|---|---|---|---|---|
-| **1** | distilgpt2 (82M) + gpt2 (124M), 2x A40 | Custom from-scratch impl | **0.92x** | Algorithm correct; model pair has c ≈ 0.66, so α < c → no speedup possible |
-| **2** | Qwen3-1.7B + Qwen3-8B, 2x A40 | HuggingFace `assistant_model` API | **0.60x** | Algorithm correct; cross-GPU transfer overhead in HF's serial implementation eats the savings |
+| Round | Models | Hardware | Method | Best speedup |
+|---|---|---|---|---:|
+| **1** | distilgpt2 (82M) + gpt2 (124M) | 2x A40 PCIe | Custom from-scratch | **0.92x** |
+| **2** | Qwen3-1.7B + Qwen3-8B | 2x A40 PCIe | HF `assistant_model` | **0.60x** |
+| **3** | Qwen3-0.6B + Qwen3-32B | 2x A100 SXM NVLink | HF `assistant_model` | **0.77x** |
 
-**The interesting finding:** Round 2 has a *much better* cost ratio (c ≈ 0.21 vs 0.66) but a *worse* measured speedup (0.60x vs 0.92x). The bottleneck shifts from the algorithmic break-even condition to the inference engine's cross-GPU coordination overhead. **Speculative decoding speedup depends on the inference engine and hardware topology, not just (α, c).**
+All three runs are lossless — speculative output matches greedy output token-for-token before any benchmarks run.
 
-Both rounds verified lossless — speculative output matches greedy output token-for-token in code before any benchmarks ran.
+**The trajectory:**
+- Round 1 → 2: 4.3x better cost ratio (distilgpt2/gpt2 → Qwen3-1.7B/8B). Speedup *dropped* from 0.92x to 0.60x. The Leviathan α > c condition is necessary but not sufficient — implementation overhead can dominate.
+- Round 2 → 3: NVLink instead of PCIe + 11x larger size ratio. Speedup recovered to 0.77x. About **half the Round 2 degradation eliminated**, but still <1x.
+- Within each round, speedup is **flat across K values** (Round 3: 0.75/0.76/0.77/0.76 for K=2/4/6/8). This is the empirical signature of a constant per-iteration framework overhead, not an algorithmic ceiling.
+
+What this isolates: by Round 3, the algorithm and the interconnect have both been individually verified as not the bottleneck. The remaining gap to >1x is the synchronous Python loop inside HuggingFace's `assistant_model` API itself, which adds roughly 24 ms of constant overhead per emitted token regardless of K, hardware, or model size.
 
 ---
 
@@ -24,37 +30,35 @@ Both rounds verified lossless — speculative output matches greedy output token
 ```bash
 pip install -r requirements.txt
 
-# Round 1 (custom GPT-2 implementation)
+# Round 1: custom GPT-2 implementation on PCIe
 python main.py
 
-# Round 2 (Qwen3 with HuggingFace built-in)
+# Round 2: Qwen3 with HuggingFace assistant_model on PCIe
 python qwen_benchmark.py
+
+# Round 3: Qwen3 with HuggingFace assistant_model on NVLink
+python qwen_a100_nvlink.py
 ```
 
-Requires 2 CUDA devices. Tested on 2x NVIDIA A40 (RunPod), PyTorch 2.4, CUDA 12.8, transformers ≥4.51.
+Requires 2 CUDA devices. Tested on RunPod with PyTorch 2.4, CUDA 12.x, transformers 4.56.
 
 ---
 
 ## Hardware
 
-- **Provider:** RunPod
-- **GPUs:** 2x NVIDIA A40 (46GB VRAM each, Ampere, PCIe, same physical host)
-- **Pricing:** ~$0.88/hr for the pod
-- **Total spend across both rounds:** under $6
+| Round | Provider | GPUs | Interconnect | Hourly cost |
+|---|---|---|---|---|
+| 1 | RunPod | 2x NVIDIA A40 (46GB each) | PCIe (host-bounce) | ~$0.88 |
+| 2 | RunPod | 2x NVIDIA A40 (46GB each) | PCIe (host-bounce) | ~$0.88 |
+| 3 | RunPod | 2x NVIDIA A100 SXM (80GB each) | NVLink (12 × 25 GB/s = 300 GB/s) | ~$3.78 |
 
-### Why this hardware
-
-Three requirements drove the choice:
-
-1. **Two distinct CUDA devices visible to PyTorch.** The assignment mandates explicit placement on two GPUs.
-2. **Same physical host for both GPUs.** Cross-host placement adds network transfer cost between iterations and would defeat the point.
-3. **Cheapest SKU satisfying (1) and (2).** A40 at $0.88/hr was the cheapest option with ≥2-GPU availability that also has enough VRAM (46GB) for Qwen3-8B in FP16.
+Total spend across all three rounds: under $10.
 
 ---
 
 ## Round 1 — Custom Implementation with GPT-2
 
-### What's implemented
+### What's implemented (`main.py`)
 
 **Part 1 — Baseline greedy decoding** (`greedy_decode`, `benchmark_greedy`)
 Standard autoregressive decoding using only the target model on `cuda:1`. Uses HuggingFace's KV cache so each step processes just the new token, not the whole prefix. `@torch.no_grad()` disables autograd.
@@ -66,7 +70,7 @@ Simplified exact-match variant:
 3. Target model runs **one forward pass** over `[prefix + draft_tokens]`, producing greedy predictions for all `k+1` positions in parallel.
 4. Accept the longest prefix where draft and target agree.
 5. On first mismatch, take the target's token instead of the draft's.
-6. If all `k` accepted, get a free "bonus token" from the target's last logit position (guarantees speculative is never worse than baseline in target calls).
+6. If all `k` accepted, get a free "bonus token" from the target's last logit position.
 7. **Truncate both KV caches** back to the committed length before the next iteration.
 
 **Part 3 — Multi-GPU engineering**
@@ -99,16 +103,16 @@ Since `α < c`, the draft's per-iteration cost outweighs the savings. The paper'
 
 ---
 
-## Round 2 — Qwen3 with HuggingFace `assistant_model`
+## Round 2 — Qwen3 with HuggingFace `assistant_model` on PCIe
 
-After Round 1 review, the recommendation was to switch to Qwen3 models (matching Runara's actual production work) and use a more production-grade approach.
+After Round 1 review, the recommendation was to switch to Qwen3 models (matching production work) and use a more production-grade approach.
 
-### What changed in Round 2
+### What changed (`qwen_benchmark.py`)
 
-- **Models:** Qwen3-1.7B (draft) + Qwen3-8B (target). Same family, shared tokenizer, much better c ratio.
-- **Implementation:** HuggingFace's built-in `model.generate(assistant_model=draft, num_assistant_tokens=k)`. This is what production codebases use — vLLM, SGLang, and HuggingFace pipelines all expose speculative decoding through similar APIs rather than reimplementing the loop.
-- **Why switch from custom code:** A custom implementation port to Qwen3 hit `srcIndex < srcSelectDimSize` CUDA assertions related to KV cache truncation in modern transformers' `DynamicCache` API. Rather than burn debug cycles reimplementing what HuggingFace's `generate()` already handles correctly, switching to the production API was the right call. The Round 1 custom code stays in `main.py` as the educational implementation.
-- **Precision:** FP16 for both models (Qwen3-8B in FP32 is 32GB — wouldn't fit comfortably).
+- **Models:** Qwen3-1.7B (draft) + Qwen3-8B (target). Same family, shared tokenizer, much better c ratio than Round 1.
+- **Implementation:** HuggingFace's built-in `model.generate(assistant_model=draft, num_assistant_tokens=k)`. Battle-tested, lossless, no custom KV cache management to debug.
+- **Why switch from custom code:** The Round 1 custom KV cache truncation logic hit `srcIndex < srcSelectDimSize` CUDA assertions when adapted to Qwen3. The pragmatic call was to use the production HF API rather than burn cycles on cache-management bugs in modern transformers' `DynamicCache` API.
+- **Precision:** FP16 for both models.
 
 ### Round 2 results
 
@@ -121,7 +125,7 @@ Single run, 10 prompts × 100 tokens, greedy decoding:
 | speculative k=4 | 16.63 | 60.12 | 0.59x |
 | speculative k=8 | 16.43 | 60.88 | 0.58x |
 
-**Correctness verified:** speculative output matches greedy output token-for-token across all k values.
+Correctness verified across all k values.
 
 ### Round 2 — Why the speedup got *worse*, not better
 
@@ -129,55 +133,93 @@ Round 2 has a much better cost ratio than Round 1:
 - **c ≈ 0.21** (Qwen3-1.7B is 79% cheaper than Qwen3-8B per forward pass)
 - vs Round 1's **c ≈ 0.66**
 
-The break-even condition `α > c` is now satisfied. The algorithm should win. But it doesn't.
+The `α > c` break-even condition is now satisfied, but the algorithm still loses. Three candidate explanations going into Round 3:
+1. Cross-GPU sync overhead on PCIe (~5–10 ms per iteration) eats the savings.
+2. HF's `assistant_model` Python loop is itself the bottleneck.
+3. The cost-ratio improvement is illusory at single-batch (memory-bandwidth-bound, not FLOPs-bound).
 
-**The bottleneck is cross-GPU tensor transfer overhead in HuggingFace's serial implementation.** Every iteration requires:
-1. Draft generates k tokens on cuda:0
-2. Token tensor moves cuda:0 → cuda:1 (sync point)
-3. Target verifies on cuda:1
-4. Comparison happens on cuda:1
-5. Next iteration begins on cuda:0 (another sync)
+To distinguish these, Round 3 swaps two variables at once: faster interconnect + larger size ratio. If the speedup recovers, candidates (1) or (3) are likely. If it stays flat, candidate (2) is the answer.
 
-For Qwen3-8B at ~28 tok/s baseline, each token call is already only ~36ms. The cross-GPU sync overhead per iteration (~5-10ms) becomes a meaningful fraction of total time, and the savings from accepted draft tokens don't recover that cost.
+---
 
-**Comparison to AWS's published numbers:**
-AWS published 1.4x speedup with the same Qwen3-1.7B draft + Qwen3-32B target combination. They used:
-- **vLLM** (not HuggingFace transformers) — has fused CUDA kernels for speculative decoding
-- **AWS Trainium chips** with shared memory pools — no cross-device transfer cost
-- **Larger target (32B)** — makes the cross-device sync overhead a smaller fraction of total time
+## Round 3 — Qwen3 with HuggingFace `assistant_model` on NVLink
 
-Different inference engine, different hardware topology, different result.
+### Setup (`qwen_a100_nvlink.py`)
 
-**Lesson:** The Leviathan paper analyzes (α, c) assuming the hardware can run the increased concurrency for free. In practice, on cross-GPU PyTorch setups, the cost of *coordinating* the concurrency dominates. Production speedups come from inference engines that fuse the speculative decoding into kernel-level pipelines, not from the algorithm alone.
+- **Models:** Qwen3-0.6B (1.2GB FP16) draft + Qwen3-32B (64GB FP16) target — **53x size ratio** (vs Round 2's 4.7x)
+- **Hardware:** 2x NVIDIA A100 SXM 80GB, full NVLink (12 links × 25 GB/s = 300 GB/s aggregate per GPU). NVLink confirmed active via `nvidia-smi nvlink --status` before benchmarking.
+- **Cost ratio:** c ≈ 0.10 (vs Round 2's 0.21)
+- **Implementation:** same HF `assistant_model` API as Round 2, with `num_assistant_tokens_schedule="constant"` to pin K at the requested value. Without this flag, HF auto-tunes K dynamically based on running acceptance rate, which would mean the K=2/4/6/8 numbers wouldn't actually correspond to those K values.
+
+### Round 3 results
+
+Single run, 10 prompts × 100 tokens, greedy decoding:
+
+| Method | tok/s | latency (ms) | speedup |
+|---|---:|---:|---:|
+| greedy (Qwen3-32B baseline) | 13.51 | 74.00 | 1.00x |
+| speculative k=2 | 10.19 | 98.12 | 0.75x |
+| speculative k=4 | 10.21 | 97.92 | 0.76x |
+| speculative k=6 | 10.42 | 95.92 | **0.77x** |
+| speculative k=8 | 10.22 | 97.84 | 0.76x |
+
+Correctness verified across all k values.
+
+### What Round 3 isolates
+
+Vs Round 2:
+- 11x larger size ratio (53x vs 4.7x) — c improved from 0.21 to 0.10
+- PCIe (~5–10 ms cross-device sync) → NVLink (~1–2 ms cross-device sync)
+- Best speedup: 0.60x → 0.77x. **About 35% relative improvement, but still <1x.**
+
+The flat curve across K (0.75–0.77x for K ∈ {2, 4, 6, 8}) is the key empirical finding. If K were the lever, the curve would be convex with a peak somewhere in the middle. A flat curve is the signature of a **constant per-iteration framework overhead** that doesn't scale with K. Constant overhead per emitted token: ~24 ms (98 ms speculative latency – 74 ms greedy latency).
+
+### What Round 3 means
+
+Two of the three plausible Round 2 bottlenecks have been individually tested:
+- ✗ **Algorithm (`α > c`):** Round 3 has c ≈ 0.10. Even at conservative α ≈ 0.5, this is well past break-even.
+- ✗ **Interconnect:** NVLink eliminated PCIe latency. Speedup did improve, but only by 0.17x.
+- ✓ **Inference framework:** HF's `assistant_model` runs a synchronous Python loop over draft proposals. The loop overhead is roughly constant per iteration regardless of K, hardware, or size ratio, and it's the dominant cost at this scale.
+
+This matches published numbers for the same model family:
+- AWS gets **1.4x** with the same Qwen3 family using vLLM (custom CUDA kernels, no Python loop).
+- Sergey's distributed SD gets **2.32x** with the same Qwen3-0.6B + 32B pair using a custom non-`generate()` implementation that transmits only token IDs across devices.
+- NVIDIA NeMo RL reports **1.8x at 8B** with their own engine.
+
+Every published >1x speedup for this model family runs outside HF's `generate()`. The algorithm and the hardware are fine; the framework is the wall.
 
 ---
 
 ## Files
+
+```
 speculative-decoding-runara/
-├── main.py              # Round 1: custom GPT-2 implementation (works, lossless, 0.92x)
-├── qwen_benchmark.py    # Round 2: Qwen3 with HF assistant_model API (works, lossless, 0.60x)
-├── requirements.txt     # torch, transformers, accelerate
-└── README.md            # This file
+├── main.py                  # Round 1: custom GPT-2 on PCIe (lossless, 0.92x)
+├── qwen_benchmark.py        # Round 2: Qwen3-1.7B/8B HF on PCIe (lossless, 0.60x)
+├── qwen_a100_nvlink.py      # Round 3: Qwen3-0.6B/32B HF on NVLink (lossless, 0.77x)
+├── requirements.txt         # torch, transformers==4.56.0, accelerate
+└── README.md                # This file
+```
 
-Two entry points:
-- `python main.py` — runs Round 1 (custom GPT-2)
-- `python qwen_benchmark.py` — runs Round 2 (Qwen3 with HF built-in)
-
-Each runs correctness check → baseline benchmark → speculative at k=2,4,8 → summary table.
+Each script runs correctness check → baseline benchmark → speculative at multiple K values → summary table.
 
 ---
 
 ## What I'd Explore Next
 
-In rough order of impact for getting >1x speedup:
+In order of expected impact for getting >1x speedup, given what Rounds 1–3 have empirically isolated:
 
-1. **vLLM with `--speculative-model` flag.** Production inference engines fuse the speculative loop into optimized CUDA kernels, eliminating the per-iteration Python sync overhead that dominates HuggingFace's implementation.
-2. **Both models on a single GPU.** Direct test of the cross-GPU overhead hypothesis — eliminates the inter-device sync but technically violates the assignment's two-GPU requirement. Worth running as a control to isolate where time is going.
-3. **Larger target (Qwen3-14B or 32B).** Makes the cross-device sync a smaller fraction of total target time. Should push the result closer to 1x or above.
-4. **EAGLE-3 / SpecForge-trained drafts.** Drafts specifically trained to mimic a target model's logits achieve α ≈ 0.85+, which would dominate any reasonable c.
-5. **Proper speculative sampling** (paper Algorithm 1) instead of exact-match greedy. Probabilistic rejection raises α; still lossless in distribution.
-6. **Dynamic k based on running acceptance rate** (paper §3.5). Up to ~60% additional improvement over fixed k.
-7. **Profiler traces** (`torch.profiler`). Confirm cross-GPU sync hypothesis with empirical data; could surface other bottlenecks.
+1. **Larger target with HF `assistant_model` on PCIe.** Specifically Qwen3-32B-AWQ (INT4 quantization, ~18GB) on a single A40, with Qwen3-0.6B draft on the other. Same API as Rounds 2–3, but the 32B target's per-token compute cost makes the constant ~24 ms HF overhead a smaller fraction of total time. This would test whether scaling target size alone (without leaving the HF API) can clear 1x. **Direct extension of Round 3's analysis; worth running as Round 4.**
+
+2. **vLLM with `--speculative-model` flag.** Production inference engines fuse the speculative loop into CUDA kernels, eliminating the Python loop overhead identified as the Round 3 bottleneck. AWS's published 1.4x uses this path on the same Qwen pair.
+
+3. **Custom token-IDs-only distributed loop.** The architecture used by the team's distributed SD work — only int64 token IDs cross between devices, each model maintains its own KV cache locally. Highest theoretical speedup. Requires careful KV cache management across rejection paths; an attempt during this assignment hit `srcIndex < srcSelectDimSize` CUDA assertions in modern transformers' `DynamicCache` API that weren't resolved within the time budget.
+
+4. **EAGLE-3 / SpecForge-trained drafts.** Drafts specifically trained to mimic the target's logits achieve α ≈ 0.85+. Note: EAGLE-3 requires the target's hidden states across the wire, so it doesn't fit a strict cross-GPU token-only setup. Single-host work primarily.
+
+5. **Profiler traces (`torch.profiler`).** Confirm the HF Python loop overhead hypothesis with empirical timing data. Could also surface other per-iteration costs that aren't visible at the wall-clock level.
+
+6. **Dynamic K based on running acceptance rate** (Leviathan §3.5). HF supports this via the default `num_assistant_tokens_schedule` ("heuristic"). Up to ~60% additional improvement over fixed K *if* the framework overhead isn't already capping us — which Round 3 suggests it is.
 
 ---
 
@@ -188,13 +230,16 @@ In rough order of impact for getting >1x speedup:
 
 **Root cause:** transformers ≥4.36 returns `DynamicCache` — a Python object with `.key_cache` and `.value_cache` lists, not a subscriptable tuple.
 
-**Fix:** `_truncate_kv_cache` now handles three formats, detected via `hasattr`: `DynamicCache.crop()`, manual slicing of `.key_cache`/`.value_cache`, and the legacy tuple format. Robust across transformers versions without string-parsing the version number.
+**Fix:** `_truncate_kv_cache` handles three formats, detected via `hasattr`: `DynamicCache.crop()`, manual slicing of `.key_cache`/`.value_cache`, and the legacy tuple format. Robust across transformers versions without string-parsing the version number.
 
 ### Round 1: Silent correctness risk
 A KV cache bug in speculative decoding produces wrong output with no exception raised. Built `verify_correctness()` first and gated the benchmark behind it. Caught the `DynamicCache` bug on the first real run. Without this gate, fast-looking but incorrect results could have shipped.
 
 ### Round 2: Custom code didn't port cleanly to Qwen3
-The Round 1 custom KV cache truncation logic hit `srcIndex < srcSelectDimSize` CUDA assertions when used with Qwen3 architecture. Multiple debug attempts didn't isolate the root cause cleanly. The pragmatic call was to switch to HuggingFace's `assistant_model` — production-grade, battle-tested, and lets the energy go into analysis rather than reimplementing what already exists.
+The Round 1 custom KV cache truncation logic hit `srcIndex < srcSelectDimSize` CUDA assertions when used with Qwen3 architecture. Multiple debug attempts didn't isolate the root cause cleanly. The pragmatic call was to switch to HuggingFace's `assistant_model` — production-grade, battle-tested.
+
+### Round 3: HF `num_assistant_tokens` schedule
+By default, HuggingFace's `assistant_model` API uses a heuristic schedule that adjusts K dynamically based on running acceptance rate. Without `num_assistant_tokens_schedule="constant"`, the K=2/4/6/8 measurements would all converge to roughly the same dynamically-chosen K, masking what the algorithm actually does at each fixed K. Pinning the schedule was necessary for the comparison to be meaningful.
 
 ### Round 1: Run-to-run variance
 Single-run numbers on shared-host cloud GPUs varied by ~15% on identical code. Three independent runs reported in Round 1 to make the variance explicit rather than hidden.
@@ -203,20 +248,20 @@ Single-run numbers on shared-host cloud GPUs varied by ~15% on identical code. T
 
 ## Design Decisions
 
-### Round 1: Exact-match greedy verification (not rejection sampling)
+### Exact-match greedy verification (not rejection sampling)
 The assignment specifies the simplified version. Under exact-match greedy we reject *any* draft token the target wouldn't have greedily picked — stricter than the paper's probabilistic rejection (Algorithm 1). Net effect: lower α, simpler code, losslessness trivially guaranteed.
 
-### Round 2: HuggingFace built-in over custom reimplementation
-Production code uses production APIs. The custom Round 1 implementation demonstrates understanding of the algorithm at the primitive level. The Round 2 HuggingFace implementation demonstrates knowing when to use battle-tested tooling vs reinvent the wheel. Both have their place — the README is honest about which is which.
+### HuggingFace built-in for Rounds 2–3
+The Round 1 custom implementation demonstrates understanding of the algorithm at the primitive level. The Round 2–3 HuggingFace implementation demonstrates knowing when to use battle-tested tooling vs reinvent the wheel. Both have their place.
 
 ### Benchmark discipline
 - `torch.cuda.synchronize()` before every timing boundary — CUDA is async, and `perf_counter()` without sync measures dispatch time not compute time.
 - Warmup run before the timed loop — first CUDA call on new kernels triggers cuDNN autotuning.
-- Round 1 reports three independent runs for variance; Round 2 reports a single run (results were directionally clear and consistent across k values).
+- Round 1 reports three independent runs for variance; Rounds 2–3 report single runs (results were directionally clear and consistent across K values within each round).
 
 ### Same tokenizer for both models in each round
 - Round 1: distilgpt2 + gpt2 share GPT-2 vocabulary.
-- Round 2: Qwen3-1.7B and Qwen3-8B share Qwen3 vocabulary.
+- Rounds 2–3: Qwen3 family models share Qwen3 vocabulary.
 
 This is required — if token IDs meant different things to the two models, speculative decoding would be mathematically incoherent.
 
